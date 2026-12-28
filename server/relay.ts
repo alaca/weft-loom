@@ -34,6 +34,8 @@ const ASK_WAIT = 2 * 60 * 1000
 const BACK_WAIT = 2 * 60 * 1000
 const KEPT_BYTES = 256 * 1024
 const MOST_A_SECOND = 400
+// How much may wait here for one person before whoever it comes from is made to wait as well.
+const MOST_WAITING = 1024 * 1024
 const MOST_ASKING = 5
 const MOST_ASKS = 20
 const MOST_LISTED = 100
@@ -61,7 +63,7 @@ type Room = {
     asks: Map<string, WebSocket>
     blocked: Set<string>
 }
-type Seat = { room: Room | null; asking: { room: Room; ask: string; name: string; expires: ReturnType<typeof setTimeout> } | null; asked: number; wrong: number; alive: boolean; sent: number; from: string }
+type Seat = { room: Room | null; asking: { room: Room; ask: string; name: string; expires: ReturnType<typeof setTimeout> } | null; asked: number; wrong: number; alive: boolean; taking: boolean; behind: boolean; held: boolean; sent: number; from: string }
 
 // What arrives is text that anyone can write, so a part of it is only taken for what it is
 // when it is of that kind: a value of another kind is as good as none.
@@ -107,10 +109,32 @@ export function createRelay(options: RelayOptions): Promise<Relay> {
     })
     const server = new WebSocketServer({ server: web, maxPayload: FRAME_LIMIT })
 
-    const say = (to: WebSocket | null | undefined, message: object | string) => {
-        if (to && to.readyState === to.OPEN) to.send(typeof message === 'string' ? message : JSON.stringify(message))
-    }
     const other = (room: Room, me: WebSocket) => (room.host === me ? room.guest : room.host)
+
+    // Someone who takes what they are sent slowly, or not at all, would have it pile up here. So
+    // nothing more is read from a line while too much waits for it or for the other in its jam.
+    const full = (socket: WebSocket | null) => socket !== null && socket.readyState === socket.OPEN && socket.bufferedAmount > MOST_WAITING
+    const hold = (socket: WebSocket | null) => {
+        const seat = socket && seats.get(socket)
+        if (!seat) return
+        const held = full(socket) || (seat.room !== null && full(other(seat.room, socket)))
+        if (held === seat.held) return
+        seat.held = held
+        if (held) return socket.pause()
+        seat.alive = true
+        socket.resume()
+    }
+    const pass = (to: WebSocket, data: string | RawData, binary: boolean) =>
+        to.send(data, { binary }, () => {
+            const seat = seats.get(to)
+            if (!seat) return
+            seat.taking = true
+            hold(to)
+            if (seat.room) hold(other(seat.room, to))
+        })
+    const say = (to: WebSocket | null | undefined, message: object | string) => {
+        if (to && to.readyState === to.OPEN) pass(to, typeof message === 'string' ? message : JSON.stringify(message), false)
+    }
 
     const freeCode = (): string => {
         for (;;) {
@@ -362,7 +386,7 @@ export function createRelay(options: RelayOptions): Promise<Relay> {
     }
 
     server.on('connection', (socket, request) => {
-        const seat: Seat = { room: null, asking: null, asked: 0, wrong: 0, alive: true, sent: 0, from: senderOf(request, options.behindProxy) }
+        const seat: Seat = { room: null, asking: null, asked: 0, wrong: 0, alive: true, taking: false, behind: false, held: false, sent: 0, from: senderOf(request, options.behindProxy) }
         let lines = 0
         for (const other of seats.values()) if (other.from === seat.from) lines++
         if (lines >= (options.maxLinesEach ?? MOST_LINES_EACH)) return socket.close(1008)
@@ -373,14 +397,16 @@ export function createRelay(options: RelayOptions): Promise<Relay> {
             if (!binary) {
                 // Whatever a message does to the code that reads it, it ends at most its own line.
                 try {
-                    return onText(socket, seat, data.toString())
+                    onText(socket, seat, data.toString())
                 } catch {
                     return socket.close(1003)
                 }
+                return hold(socket)
             }
             // Sounds travel as they are, in pieces, and are only handed on.
             const to = seat.room ? other(seat.room, socket) : null
-            if (to && to.readyState === to.OPEN) to.send(data, { binary: true })
+            if (to && to.readyState === to.OPEN) pass(to, data, true)
+            hold(socket)
         })
         socket.on('close', () => {
             unask(seat)
@@ -395,14 +421,26 @@ export function createRelay(options: RelayOptions): Promise<Relay> {
         socket.on('error', () => socket.terminate())
     })
 
-    const counting = setInterval(() => seats.forEach((seat) => (seat.sent = 0)), 1000)
+    // Someone who is made to wait cannot be heard asking whether their line still carries, and
+    // would give it up. They are told that it does without asking.
+    const counting = setInterval(() => {
+        for (const [socket, seat] of seats) {
+            seat.sent = 0
+            if (seat.held && !full(socket)) say(socket, { t: 'beat' })
+        }
+    }, 1000)
     const beating = setInterval(() => {
         for (const [socket, seat] of seats) {
-            if (!seat.alive) {
+            // No answer is heard from someone who is made to wait for the other, and someone slow
+            // is only asked once they have taken all that waited: they are there if they take it.
+            const excused = full(socket) ? seat.taking : seat.held || (seat.taking && seat.behind)
+            if (!seat.alive && !excused) {
                 socket.terminate()
                 continue
             }
             seat.alive = false
+            seat.taking = false
+            seat.behind = socket.bufferedAmount > 0
             socket.ping()
         }
     }, options.beatMs ?? BEAT)

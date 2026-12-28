@@ -249,6 +249,29 @@ describe('the relay of a jam', () => {
         expect(relay.rooms()).toBe(2)
     })
 
+    it('makes the one who sends wait while the other takes nothing, tells them their line carries, and loses no piece', async () => {
+        const { host, guest } = await pair()
+        guest.socket.pause()
+        const pieces = 80
+        for (let at = 0; at < pieces; at++) host.socket.send(Buffer.alloc(500 * 1024, at), { binary: true })
+        expect(await host.next('beat')).toEqual({ t: 'beat' })
+        expect(host.socket.bufferedAmount).toBeGreaterThan(10 * 1024 * 1024)
+        guest.socket.resume()
+        host.send({ t: 'tell', d: 'after' })
+        await guest.next('told')
+        expect(guest.frames.map((frame) => frame[0])).toEqual(Array.from({ length: pieces }, (_, at) => at))
+        expect(host.socket.readyState).toBe(WebSocket.OPEN)
+    })
+
+    it('does not hold two who send to each other and take nothing', async () => {
+        await relay.close()
+        relay = await createRelay({ port: 0, beatMs: 100 })
+        const { host, guest } = await pair()
+        for (const one of [host, guest]) one.socket.pause()
+        for (let at = 0; at < 40; at++) for (const one of [host, guest]) one.socket.send(Buffer.alloc(500 * 1024), { binary: true })
+        await expect.poll(async () => ((await (await fetch(`http://127.0.0.1:${relay.port}/rooms`)).json()) as { lines: number }).lines, { timeout: 4000 }).toBe(0)
+    })
+
     it('drops a line that no longer answers', async () => {
         await relay.close()
         relay = await createRelay({ port: 0, beatMs: 30 })
